@@ -21,12 +21,19 @@ import sys
 from pathlib import Path
 from typing import Any, Protocol, cast, final, override
 
-import numpy as np
-
 try:
     import cv2
 except ImportError:
     cv2 = None
+
+import numpy as np
+from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import QCloseEvent, QImage, QPixmap, QResizeEvent
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup,
+                               QComboBox, QFrame, QGroupBox, QHBoxLayout,
+                               QHeaderView, QLabel, QMainWindow, QPushButton,
+                               QSizePolicy, QSlider, QTableWidget,
+                               QTableWidgetItem, QVBoxLayout, QWidget)
 
 try:
     import serial
@@ -43,29 +50,6 @@ class LightSerialPort(Protocol):
     def close(self) -> None: ...
 
 
-from PySide6.QtCore import QObject, QSize, QThread, QTimer, Qt, Signal, Slot
-from PySide6.QtGui import QCloseEvent, QImage, QPixmap, QResizeEvent
-from PySide6.QtWidgets import (
-    QApplication,
-    QAbstractItemView,
-    QButtonGroup,
-    QComboBox,
-    QFrame,
-    QGroupBox,
-    QHeaderView,
-    QHBoxLayout,
-    QLabel,
-    QMainWindow,
-    QPushButton,
-    QSizePolicy,
-    QSlider,
-    QTableWidget,
-    QTableWidgetItem,
-    QVBoxLayout,
-    QWidget,
-)
-
-
 CAMERA_WIDTH = 640
 CAMERA_HEIGHT = 480
 WINDOW_WIDTH = 1024
@@ -74,6 +58,7 @@ LIGHT_SERIAL_DEVICE = "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bri
 LIGHT_SERIAL_BAUD = 115200
 CALIBRATION_FILE = Path(__file__).with_name("calibration1.json")
 DEFAULT_HEF = Path(__file__).with_name("yolov11_udang.hef")
+DEFAULT_MM_PER_PIXEL = 65.0 / 170.0
 
 
 def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[str]]:
@@ -84,15 +69,20 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
         help="Hailo device interface (default: pcie)",
     )
     parser.add_argument("--imgsz", type=int, default=640, help="Square network input size")
-    parser.add_argument("--conf", type=float, default=0.25, help="Detection confidence threshold")
+    parser.add_argument("--conf", type=float, default=0.51, help="Detection confidence threshold")
     parser.add_argument("--iou", type=float, default=0.7, help="NMS IoU threshold")
     parser.add_argument("--mask-threshold", type=float, default=0.5, help="Mask threshold")
     parser.add_argument("--classes", type=int, nargs="+", default=[3], help="Class IDs to measure")
     parser.add_argument("--boxes-output", default=None, help="Detection output stream name")
     parser.add_argument("--masks-output", default=None, help="Mask output stream name")
-    parser.add_argument(
-        "--mm-per-pixel", type=float, default=None,
-        help="Optional calibrated scale; omit to display Feret lengths in pixels",
+    scale_options = parser.add_mutually_exclusive_group()
+    scale_options.add_argument(
+        "--mm-per-pixel", type=float, default=DEFAULT_MM_PER_PIXEL,
+        help="Millimeters per pixel (default calibration: 65 mm / 170 px)",
+    )
+    scale_options.add_argument(
+        "--pixels", dest="mm_per_pixel", action="store_const", const=None,
+        default=argparse.SUPPRESS, help="Display unscaled Feret lengths in pixels",
     )
     parser.add_argument("--windowed", action="store_true", help="Show a resizable window instead of fullscreen")
     settings, qt_args = parser.parse_known_args(argv)
@@ -422,14 +412,10 @@ class HailoMeasurementWorker(QObject):
             if not hef_path.is_file():
                 raise FileNotFoundError(f"Hailo model not found: {hef_path}")
 
-            from hailo_feret_measure import (
-                HailoSegmenter,
-                annotate,
-                choose_outputs,
-                longest_mask_points,
-                restore_box,
-                restore_mask,
-            )
+            from hailo_feret_measure import (HailoSegmenter, annotate,
+                                             choose_outputs,
+                                             longest_mask_points, restore_box,
+                                             restore_mask)
 
             self._choose_outputs = choose_outputs
             self._restore_mask = restore_mask
@@ -506,13 +492,12 @@ class HailoMeasurementWorker(QObject):
 
     @Slot()
     def shutdown(self) -> None:
-        if self.segmenter_active:
-            try:
+        try:
+            if self.segmenter_active:
                 self.segmenter.__exit__(None, None, None)
-            except Exception:
-                pass
+        finally:
             self.segmenter_active = False
-        QThread.currentThread().quit()
+            QThread.currentThread().quit()
 
 
 @final
@@ -703,7 +688,7 @@ class ShrimpCameraWindow(QMainWindow):
         refresh_button.clicked.connect(self.refresh_cameras)
         layout.addWidget(refresh_button)
 
-        self.reconnect_light_button.setObjectName("reconnectButton")
+        self.reconnect_light_button .setObjectName("reconnectButton")
         self.reconnect_light_button.setToolTip("Reconnect the light controller")
         self.reconnect_light_button.clicked.connect(self.connect_light_controller)
         layout.addWidget(self.reconnect_light_button)
@@ -862,25 +847,25 @@ class ShrimpCameraWindow(QMainWindow):
                 return int(match.group()) if match is not None else 999
 
             devices = sorted(Path("/dev").glob("video*"), key=device_number)
-            cameras: list[tuple[str, str | int]] = []
+            device_cameras: list[tuple[str, str | int]] = []
             for device in devices:
                 name_file = Path("/sys/class/video4linux") / device.name / "name"
                 try:
                     name = name_file.read_text(encoding="utf-8").strip()
                 except OSError:
                     name = "Video device"
-                cameras.append((f"{name} ({device})", str(device)))
-            return cameras
+                device_cameras.append((f"{name} ({device})", str(device)))
+            return device_cameras
 
         if cv2 is None:
             return []
-        cameras: list[tuple[str, str | int]] = []
+        index_cameras: list[tuple[str, str | int]] = []
         for index in range(6):
             capture = cv2.VideoCapture(index)
             if capture.isOpened():
-                cameras.append((f"Camera {index}", index))
+                index_cameras.append((f"Camera {index}", index))
             capture.release()
-        return cameras
+        return index_cameras
 
     def refresh_cameras(self) -> None:
         selected_device = self.camera_combo.currentData()
@@ -1062,7 +1047,7 @@ class ShrimpCameraWindow(QMainWindow):
         self.count_value.setText(str(len(measurements)))
         self.length_table.setRowCount(len(measurements))
         for row, item in enumerate(measurements):
-            length_px = float(item["length_px"])
+            length_px = float(cast(float, item["length_px"]))
             if self.settings.mm_per_pixel is None:
                 length_text = f"{length_px:.1f}"
             else:
@@ -1084,11 +1069,12 @@ class ShrimpCameraWindow(QMainWindow):
             "background-color: #e3f3e8; color: #28613a; border-radius: 12px;"
             " font-size: 12px; font-weight: 700; padding: 5px 10px;"
         )
-        if self.settings.mm_per_pixel is None:
-            unit_note = "Lengths are in pixels; provide --mm-per-pixel to display millimeters."
-        else:
-            unit_note = f"Scale: {self.settings.mm_per_pixel:g} mm/px."
-        self.status_message.setText(f"Measured {len(measurements)} shrimp. {unit_note}")
+        # if self.settings.mm_per_pixel is None:
+        #     unit_note = "Lengths are in pixels; provide --mm-per-pixel to display millimeters."
+        # else:
+        #     unit_note = f"Scale: {self.settings.mm_per_pixel:g} mm/px."
+        # self.status_message.setText(f"Measured {len(measurements)} shrimp. {unit_note}")
+        self.status_message.setText(f"Measured {len(measurements)} shrimp. ")
 
     def _measurement_failed(self, message: str) -> None:
         self.measurement_busy = False
@@ -1206,7 +1192,6 @@ class ShrimpCameraWindow(QMainWindow):
         if self.manual_button.isChecked():
             self._write_light_command(f"M{self.light_slider.value():03d}")
 
-    @override
     def _sync_camera_controls_width(self) -> None:
         if self.light_controls is not None:
             self.light_controls.setFixedWidth(self.video_view.width())
