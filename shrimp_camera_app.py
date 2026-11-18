@@ -9,6 +9,9 @@ Run in a resizable development window:
 
 The interface is sized for a 1024x600 touch display. Shrimp segmentation and
 Feret measurements are provided by the Hailo runtime and ``yolov11_udang.hef``.
+
+how to run in a virtual environment with dependencies installed:
+./venv-udang/bin/python shrimp_camera_app.py
 """
 
 from __future__ import annotations
@@ -57,7 +60,8 @@ WINDOW_HEIGHT = 600
 LIGHT_SERIAL_DEVICE = "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0"
 LIGHT_SERIAL_BAUD = 115200
 CALIBRATION_FILE = Path(__file__).with_name("calibration1.json")
-DEFAULT_HEF = Path(__file__).with_name("yolov11_udang.hef")
+#DEFAULT_HEF = Path(__file__).with_name("yolov11_udang.hef")
+DEFAULT_HEF = Path(__file__).with_name("best_seg.hef")
 DEFAULT_MM_PER_PIXEL = 65.0 / 170.0
 
 
@@ -69,10 +73,10 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[
         help="Hailo device interface (default: pcie)",
     )
     parser.add_argument("--imgsz", type=int, default=640, help="Square network input size")
-    parser.add_argument("--conf", type=float, default=0.51, help="Detection confidence threshold")
+    parser.add_argument("--conf", type=float, default=0.6, help="Detection confidence threshold")
     parser.add_argument("--iou", type=float, default=0.7, help="NMS IoU threshold")
     parser.add_argument("--mask-threshold", type=float, default=0.5, help="Mask threshold")
-    parser.add_argument("--classes", type=int, nargs="+", default=[3], help="Class IDs to measure")
+    parser.add_argument("--classes", type=int, nargs="+", default=[1], help="Class IDs to measure")
     parser.add_argument("--boxes-output", default=None, help="Detection output stream name")
     parser.add_argument("--masks-output", default=None, help="Mask output stream name")
     scale_options = parser.add_mutually_exclusive_group()
