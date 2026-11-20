@@ -60,7 +60,7 @@ WINDOW_HEIGHT = 600
 LIGHT_SERIAL_DEVICE = "/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0"
 LIGHT_SERIAL_BAUD = 115200
 CALIBRATION_FILE = Path(__file__).with_name("calibration1.json")
-DEFAULT_HEF = Path(__file__).with_name("yolov11_udang.hef")
+DEFAULT_HEF = Path(__file__).with_name("best_seg.hef")
 DEFAULT_MM_PER_PIXEL = 65.0 / 170.0
 
 
