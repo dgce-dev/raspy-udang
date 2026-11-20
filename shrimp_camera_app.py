@@ -16,6 +16,8 @@ how to run in a virtual environment with dependencies installed:
 
 from __future__ import annotations
 
+import csv
+from datetime import datetime
 import argparse
 import errno
 import json
@@ -63,6 +65,7 @@ CALIBRATION_FILE = Path(__file__).with_name("calibration1.json")
 #DEFAULT_HEF = Path(__file__).with_name("yolov11_udang.hef")
 DEFAULT_HEF = Path(__file__).with_name("best_seg.hef")
 DEFAULT_MM_PER_PIXEL = 65.0 / 170.0
+CAPTURE_DIR = Path(__file__).with_name("captures")
 
 
 def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[str]]:
@@ -404,6 +407,7 @@ class HailoMeasurementWorker(QObject):
         self._restore_box: Any = None
         self._longest_mask_points: Any = None
         self._annotate: Any = None
+        
 
     @Slot()
     def initialize(self) -> None:
@@ -442,8 +446,8 @@ class HailoMeasurementWorker(QObject):
 
         self.backend_ready.emit(True, "Hailo segmentation ready")
 
-    @Slot(object)
-    def measure(self, frame: object) -> None:
+    @Slot(object, float)
+    def measure(self, frame: object, conf: float) -> None:
         if not self.segmenter_active or cv2 is None:
             self.measurement_ready.emit([], None, "Hailo measurement backend is unavailable")
             return
@@ -456,7 +460,7 @@ class HailoMeasurementWorker(QObject):
                 self.settings.boxes_output,
                 self.settings.masks_output,
                 self.settings.imgsz,
-                self.settings.conf,
+                conf,
                 self.settings.iou,
                 self.settings.classes,
             )
@@ -467,7 +471,7 @@ class HailoMeasurementWorker(QObject):
                     continue
                 confidence, class_id = float(row[4]), int(row[5])
                 if (
-                    confidence < self.settings.conf
+                    confidence < conf
                     or class_id not in self.settings.classes
                     or index >= len(masks)
                 ):
@@ -488,7 +492,7 @@ class HailoMeasurementWorker(QObject):
                         row, image.shape, self.settings.imgsz, scale, pad_x, pad_y
                     ),
                 })
-            annotated = self._annotate(image, measurements)
+            annotated = self._annotate(image, measurements, self.settings.mm_per_pixel)
             self.measurement_ready.emit(measurements, annotated, "")
         except (Exception, SystemExit) as exc:
             message = str(exc).strip() or type(exc).__name__
@@ -572,7 +576,7 @@ class ShrimpCameraWindow(QMainWindow):
 
     light_mode_changed: Signal = Signal(str)
     light_intensity_changed: Signal = Signal(int)
-    measurement_requested: Signal = Signal(object)
+    measurement_requested: Signal = Signal(object, float)   # sebelumnya Signal(object)
     measurement_shutdown: Signal = Signal()
 
     def __init__(self, settings: argparse.Namespace | None = None) -> None:
@@ -587,6 +591,10 @@ class ShrimpCameraWindow(QMainWindow):
         self.camera_thread: CameraThread | None = None
         self.latest_frame: QImage | None = None
         self.captured_frame: QImage | None = None
+        self.raw_frame: QImage | None = None
+        self.last_annotated: np.ndarray | None = None
+        self.last_measurements: list[dict[str, object]] = []
+        self.last_conf: float = self.settings.conf
         self.is_frozen: bool = False
         self.serial_connection: LightSerialPort | None = None
         self.measurement_backend_ready = False
@@ -615,10 +623,13 @@ class ShrimpCameraWindow(QMainWindow):
         self.status_message = QLabel("Waiting for a capture")
         self.count_value = QLabel("—")
         self.length_table = QTableWidget(4, 2)
+        self.conf_slider = QSlider(Qt.Orientation.Horizontal)
+        self.conf_value = QLabel(f"{self.settings.conf:.2f}")
         self.camera_status = QLabel("● Camera offline")
         self.light_controller_status = QLabel("● Light controller offline")
         self.reconnect_light_button = QPushButton("Reconnect light")
-        self.capture_button = QPushButton("CAPTURE")
+        self.resume_button = QPushButton("RESUME LIVE")
+        self.save_button = QPushButton("SAVE")
         self.measure_button = QPushButton("MEASURE")
         self.quit_button = QPushButton("QUIT")
 
@@ -804,6 +815,23 @@ class ShrimpCameraWindow(QMainWindow):
         self.length_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.length_table.setMaximumHeight(four_row_height)
         layout.addWidget(self.length_table, 1)
+        conf_row = QHBoxLayout()
+        conf_title = QLabel("CONFIDENCE")
+        conf_title.setObjectName("eyebrow")
+        self.conf_value.setObjectName("secondaryText")
+        self.conf_value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        conf_row.addWidget(conf_title)
+        conf_row.addStretch()
+        conf_row.addWidget(self.conf_value)
+        layout.addLayout(conf_row)
+
+        self.conf_slider.setRange(5, 95)
+        self.conf_slider.setSingleStep(1)
+        self.conf_slider.setPageStep(5)
+        self.conf_slider.setValue(round(self.settings.conf * 100))
+        self.conf_slider.valueChanged.connect(self._confidence_changed)
+        
+        layout.addWidget(self.conf_slider)
 
         # placeholder = QLabel("Measurement pipeline placeholder")
         # placeholder.setObjectName("secondaryText")
@@ -828,11 +856,17 @@ class ShrimpCameraWindow(QMainWindow):
             connection_status.addWidget(status)
         layout.addLayout(connection_status, 1)
 
-        self.capture_button.setObjectName("captureButton")
-        self.capture_button.setMinimumWidth(145)
-        self.capture_button.setEnabled(False)
-        self.capture_button.clicked.connect(self.toggle_capture)
-        layout.addWidget(self.capture_button)
+        self.resume_button.setObjectName("captureButton")
+        self.resume_button.setMinimumWidth(145)
+        self.resume_button.setEnabled(False)
+        self.resume_button.clicked.connect(self.resume_live)
+        layout.addWidget(self.resume_button)
+
+        self.save_button.setObjectName("captureButton")
+        self.save_button.setMinimumWidth(100)
+        self.save_button.setEnabled(False)
+        self.save_button.clicked.connect(self.save_capture)
+        layout.addWidget(self.save_button)
 
         self.measure_button.setObjectName("measureButton")
         self.measure_button.setMinimumWidth(215)
@@ -904,8 +938,11 @@ class ShrimpCameraWindow(QMainWindow):
         self.stop_camera()
         self.latest_frame = None
         self.captured_frame = None
+        self.raw_frame = None
+        self.last_annotated = None
+        self.last_measurements = []
         self.is_frozen = False
-        self.capture_button.setText("CAPTURE")
+        self._update_buttons()
         self.video_view.show_message("Connecting to camera…")
         self._set_camera_state(False, "Connecting…")
 
@@ -928,52 +965,115 @@ class ShrimpCameraWindow(QMainWindow):
         if not self.is_frozen:
             self.video_view.show_image(image)
         self._set_camera_state(True, "Camera OK")
-        self.capture_button.setEnabled(not self.measurement_busy)
-        self.measure_button.setEnabled(self.measurement_backend_ready and not self.measurement_busy)
+        self._update_buttons()
 
     def _camera_error(self, message: str) -> None:
         self.video_view.show_message(message)
         self._set_camera_state(False, "Camera error")
-        self.capture_button.setEnabled(False)
-        self.measure_button.setEnabled(False)
+        self.latest_frame = None
+        self.is_frozen = False
+        self.captured_frame = None
+        self.raw_frame = None
+        self.last_annotated = None
+        self._update_buttons()
+
+    def _update_buttons(self) -> None:
+        """Single place that decides which buttons are enabled and what they say."""
+        idle = not self.measurement_busy
+        has_frame = self.latest_frame is not None or (
+            self.is_frozen and self.raw_frame is not None
+        )
+        self.resume_button.setEnabled(self.is_frozen and idle)
+        self.save_button.setEnabled(has_frame and idle)
+        self.measure_button.setEnabled(self.measurement_backend_ready and has_frame and idle)
+        self.measure_button.setText("MEASURE AGAIN" if self.is_frozen else "MEASURE")
 
     def _set_camera_state(self, online: bool, message: str) -> None:
         color = "#356ae6" if online else "#e07171";
         self.camera_status.setText(f"● {message}")
         self.camera_status.setStyleSheet(f"color: {color};")
 
-    def toggle_capture(self) -> None:
-        if self.latest_frame is None:
+    def resume_live(self) -> None:
+        if not self.is_frozen or self.measurement_busy:
             return
-        if self.is_frozen:
-            self.is_frozen = False
-            self.captured_frame = None
-            self.capture_button.setText("CAPTURE")
-            self.status_badge.setText("READY")
-            self.status_badge.setStyleSheet("")
-            self.status_message.setText("Live view resumed")
+        self.is_frozen = False
+        self.captured_frame = None
+        self.raw_frame = None
+        self.last_annotated = None
+        self.last_measurements = []
+        self.status_badge.setText("READY")
+        self.status_badge.setStyleSheet("")
+        self.status_message.setText("Live view resumed")
+        self._update_buttons()
+        if self.latest_frame is not None:
+            self.video_view.show_image(self.latest_frame)
+
+    def save_capture(self) -> None:
+        """Save the current frame without changing live/frozen mode."""
+        if self.measurement_busy or cv2 is None:
+            return
+        if self.is_frozen and self.raw_frame is not None:
+            source = self.raw_frame
+        else:
+            source = self.latest_frame
+        if source is None:
             return
 
-        self.captured_frame = self.latest_frame.copy()
-        self.is_frozen = True
-        self.video_view.show_image(self.captured_frame)
-        self.capture_button.setText("RESUME LIVE")
-        self.status_badge.setText("CAPTURED")
-        self.status_badge.setStyleSheet("")
-        self.status_message.setText("Frame captured and ready to measure")
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+        try:
+            CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
+            raw_name = f"{stamp}_raw.png"
+            if not cv2.imwrite(str(CAPTURE_DIR / raw_name), self._qimage_to_bgr(source)):
+                raise OSError("cannot write image file")
+            saved = 1
+            if self.is_frozen and self.last_annotated is not None:
+                annotated_name = f"{stamp}_annotated.png"
+                if not cv2.imwrite(str(CAPTURE_DIR / annotated_name), self.last_annotated):
+                    raise OSError("cannot write annotated image")
+                saved = 2
+                self._append_measurement_csv(stamp, raw_name)
+        except (OSError, RuntimeError, ValueError, cv2.error) as exc:
+            self.status_message.setText(f"Save failed: {exc}")
+            return
+        self.status_message.setText(f"Saved {saved} file(s) to {CAPTURE_DIR.name}/ ({stamp})")
+
+    def _append_measurement_csv(self, stamp: str, image_name: str) -> None:
+        csv_path = CAPTURE_DIR / "measurements.csv"
+        is_new = not csv_path.exists()
+        scale = self.settings.mm_per_pixel
+        with csv_path.open("a", newline="", encoding="utf-8") as csv_file:
+            writer = csv.writer(csv_file)
+            if is_new:
+                writer.writerow([
+                    "timestamp", "image", "conf_threshold",
+                    "shrimp", "length_px", "length_mm", "confidence",
+                ])
+            for number, item in enumerate(self.last_measurements, start=1):
+                length_px = float(cast(float, item["length_px"]))
+                length_mm = "" if scale is None else f"{length_px * scale:.2f}"
+                writer.writerow([
+                    stamp, image_name, f"{self.last_conf:.2f}",
+                    number, f"{length_px:.2f}", length_mm, item["confidence"],
+                ])
 
     def measure_current_frame(self) -> None:
         """Freeze the selected frame and run Hailo inference in the worker thread."""
         if self.measurement_busy or not self.measurement_backend_ready:
             return
-        frame = self.captured_frame if self.is_frozen and self.captured_frame is not None else self.latest_frame
+        if self.is_frozen and self.raw_frame is not None:
+            frame = self.raw_frame
+        else:
+            frame = self.latest_frame
         if frame is None:
             return
 
-        self.captured_frame = frame.copy()
+        self.raw_frame = frame.copy()
+        self.captured_frame = self.raw_frame
+        self.last_annotated = None
+        self.last_measurements = []
+        self.last_conf = self.settings.conf
         self.is_frozen = True
         self.video_view.show_image(self.captured_frame)
-        self.capture_button.setText("RESUME LIVE")
         self.count_value.setText("—")
         self.length_table.setRowCount(0)
         self.status_badge.setText("MEASURING")
@@ -983,14 +1083,13 @@ class ShrimpCameraWindow(QMainWindow):
         )
         self.status_message.setText("Running Hailo segmentation and Feret measurement…")
         self.measurement_busy = True
-        self.capture_button.setEnabled(False)
-        self.measure_button.setEnabled(False)
+        self._update_buttons()
         try:
-            frame_bgr = self._qimage_to_bgr(self.captured_frame)
+            frame_bgr = self._qimage_to_bgr(self.raw_frame)
         except (RuntimeError, ValueError) as exc:
             self._measurement_failed(str(exc))
             return
-        self.measurement_requested.emit(frame_bgr)
+        self.measurement_requested.emit(frame_bgr, self.last_conf)
 
     @staticmethod
     def _qimage_to_bgr(image: QImage) -> np.ndarray:
@@ -1025,7 +1124,6 @@ class ShrimpCameraWindow(QMainWindow):
             self.status_badge.setText("READY")
             self.status_badge.setStyleSheet("")
             self.status_message.setText(message)
-            self.measure_button.setEnabled(self.latest_frame is not None and not self.measurement_busy)
         else:
             self.status_badge.setText("MODEL ERROR")
             self.status_badge.setStyleSheet(
@@ -1033,20 +1131,22 @@ class ShrimpCameraWindow(QMainWindow):
                 " font-size: 12px; font-weight: 700; padding: 5px 10px;"
             )
             self.status_message.setText(f"Hailo measurement is unavailable: {message}")
-            self.measure_button.setEnabled(False)
+        self._update_buttons()
 
     def _measurement_completed(self, result: object, annotated: object, error: str) -> None:
         self.measurement_busy = False
-        self.capture_button.setEnabled(self.latest_frame is not None)
-        self.measure_button.setEnabled(self.measurement_backend_ready and self.latest_frame is not None)
+        self._update_buttons()
+        
         if error:
             self._measurement_failed(error)
             return
 
         measurements = cast(list[dict[str, object]], result)
+        self.last_measurements = measurements
         if isinstance(annotated, np.ndarray):
-            self.captured_frame = self._bgr_to_qimage(annotated)
-            self.video_view.show_image(self.captured_frame)
+            self.last_annotated = annotated
+            self.video_view.show_image(self._bgr_to_qimage(annotated))
+            
 
         self.count_value.setText(str(len(measurements)))
         self.length_table.setRowCount(len(measurements))
@@ -1065,7 +1165,7 @@ class ShrimpCameraWindow(QMainWindow):
                 "background-color: #fbe4e7; color: #a42f3e; border-radius: 12px;"
                 " font-size: 12px; font-weight: 700; padding: 5px 10px;"
             )
-            self.status_message.setText("No shrimp detected. Check the frame, lighting, and model class settings.")
+            self.status_message.setText("No shrimp detected. Try lowering the confidence slider.")
             return
 
         self.status_badge.setText("MEASURED")
@@ -1078,12 +1178,11 @@ class ShrimpCameraWindow(QMainWindow):
         # else:
         #     unit_note = f"Scale: {self.settings.mm_per_pixel:g} mm/px."
         # self.status_message.setText(f"Measured {len(measurements)} shrimp. {unit_note}")
-        self.status_message.setText(f"Measured {len(measurements)} shrimp. ")
+        self.status_message.setText(f"Measured {len(measurements)} shrimp (conf {self.settings.conf:.2f}).")
 
     def _measurement_failed(self, message: str) -> None:
         self.measurement_busy = False
-        self.capture_button.setEnabled(self.latest_frame is not None)
-        self.measure_button.setEnabled(self.measurement_backend_ready and self.latest_frame is not None)
+        self._update_buttons()
         self.status_badge.setText("MEASURE ERROR")
         self.status_badge.setStyleSheet(
             "background-color: #fbe4e7; color: #a42f3e; border-radius: 12px;"
@@ -1191,6 +1290,11 @@ class ShrimpCameraWindow(QMainWindow):
         if self.manual_button.isChecked():
             self.light_command_timer.start()
         self.light_intensity_changed.emit(value)
+    
+    def _confidence_changed(self, value: int) -> None:
+        conf = value / 100
+        self.settings.conf = conf
+        self.conf_value.setText(f"{conf:.2f}")
 
     def _send_manual_intensity(self) -> None:
         if self.manual_button.isChecked():
