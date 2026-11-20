@@ -128,8 +128,9 @@ def restore_box(box, original_shape, size, scale, pad_x, pad_y):
             max(0, min(width - 1, round(values[2]))), max(0, min(height - 1, round(values[3])))]
 
 
-def annotate(image, measurements):
+def annotate(image, measurements, mm_per_pixel=None):
     output = image.copy()
+    font = cv2.FONT_HERSHEY_SIMPLEX
     for index, item in enumerate(measurements, start=1):
         a, b = item["endpoint_a_xy"], item["endpoint_b_xy"]
         if a is None or b is None:
@@ -137,9 +138,18 @@ def annotate(image, measurements):
         cv2.line(output, tuple(a), tuple(b), (0, 0, 255), 2, cv2.LINE_AA)
         cv2.circle(output, tuple(a), 5, (255, 255, 0), -1)
         cv2.circle(output, tuple(b), 5, (255, 255, 0), -1)
-        label = f"#{index}: {item['length_px']:.1f} px"
-        cv2.putText(output, label, (min(a[0], b[0]), max(20, min(a[1], b[1]) - 8)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2, cv2.LINE_AA)
+
+        if mm_per_pixel is None:
+            label = f"#{index}: {item['length_px']:.1f} px"
+        else:
+            label = f"#{index}: {item['length_px'] * mm_per_pixel:.1f} mm"
+
+        (text_w, _), _ = cv2.getTextSize(label, font, 0.55, 2)
+        x = max(3, min(min(a[0], b[0]), output.shape[1] - text_w - 3))
+        y = max(20, min(a[1], b[1]) - 8)
+        # black outline first so the red text stays readable on any background
+        cv2.putText(output, label, (x, y), font, 0.55, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(output, label, (x, y), font, 0.55, (0, 0, 255), 2, cv2.LINE_AA)
     return output
 
 
