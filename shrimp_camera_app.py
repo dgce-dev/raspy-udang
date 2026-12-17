@@ -51,8 +51,12 @@ class LightSerialPort(Protocol):
     in_waiting: int
 
     def write(self, data: object) -> int | None: ...
+    def read(self, size: int = 1) -> bytes: ...   # tambahan
     def flush(self) -> None: ...
     def close(self) -> None: ...
+
+
+ADC_PATTERN = re.compile(r"\[AUTO\]\s*Raw TDS:\s*(\d+)\s*\|\s*Output Lampu:\s*(\d+)\s*%")
 
 
 CAMERA_WIDTH = 640
@@ -633,6 +637,15 @@ class ShrimpCameraWindow(QMainWindow):
         self.measure_button = QPushButton("MEASURE")
         self.quit_button = QPushButton("QUIT")
 
+
+        self.light_rx_buffer = ""
+        self.adc_value = QLabel("ADC —")
+
+        self.light_read_timer = QTimer(self)
+        self.light_read_timer.setInterval(100)
+        self.light_read_timer.timeout.connect(self._read_light_serial)
+        self.light_read_timer.start()
+
         self._build_ui()
         self.measurement_thread = QThread(self)
         self.measurement_worker = HailoMeasurementWorker(self.settings)
@@ -723,13 +736,11 @@ class ShrimpCameraWindow(QMainWindow):
         layout.setContentsMargins(12, 14, 12, 8)
         layout.setSpacing(8)
 
-        mode_label = QLabel("Mode")
-        mode_label.setObjectName("secondaryText")
-        layout.addWidget(mode_label)
+
 
         for button in (self.auto_button, self.manual_button):
             button.setCheckable(True)
-            button.setMinimumWidth(82)
+            button.setMinimumWidth(70)    # sebelumnya 82
 
         mode_group = QButtonGroup(self)
         mode_group.setExclusive(True)
@@ -755,6 +766,13 @@ class ShrimpCameraWindow(QMainWindow):
         self.light_value.setMinimumWidth(52)
         self.light_value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self.light_value)
+
+        self.adc_value.setObjectName("secondaryText")
+        self.adc_value.setMinimumWidth(80)
+        self.adc_value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.adc_value.setVisible(False)   # hanya tampil di mode auto
+        layout.addWidget(self.adc_value)
+
         return group
 
     def _build_results_panel(self) -> QGroupBox:
@@ -1256,6 +1274,35 @@ class ShrimpCameraWindow(QMainWindow):
         except OSError:
             self._mark_light_controller_disconnected()
 
+    def _read_light_serial(self) -> None:
+        conn = self.serial_connection
+        if conn is None or not conn.is_open:
+            return
+        try:
+            waiting = conn.in_waiting
+            if waiting <= 0:
+                return
+            data = conn.read(waiting)
+        except OSError:
+            self._mark_light_controller_disconnected()
+            return
+
+        self.light_rx_buffer += data.decode("ascii", errors="ignore")
+        if len(self.light_rx_buffer) > 2048:          # cegah buffer membengkak
+            self.light_rx_buffer = self.light_rx_buffer[-512:]
+
+        *lines, self.light_rx_buffer = self.light_rx_buffer.split("\n")
+        for line in lines:
+            match = ADC_PATTERN.search(line)
+            if match is not None and self.auto_button.isChecked():
+                adc, percent = match.groups()
+                self.adc_value.setText(f"ADC {adc}")
+                # opsional: gerakkan slider mengikuti output auto
+                self.light_slider.blockSignals(True)
+                self.light_slider.setValue(int(percent))
+                self.light_slider.blockSignals(False)
+                self.light_value.setText(f"{percent}%")
+
     def _mark_light_controller_disconnected(self) -> None:
         if self.serial_connection is not None:
             try:
@@ -1263,6 +1310,7 @@ class ShrimpCameraWindow(QMainWindow):
             except OSError:
                 pass
         self.serial_connection = None
+        self.light_rx_buffer = ""
         self._set_light_controller_state(False, "Light controller disconnected")
 
     def _write_light_command(self, command: str) -> None:
@@ -1270,7 +1318,7 @@ class ShrimpCameraWindow(QMainWindow):
             self.connect_light_controller()
             return
         try:
-            self.serial_connection.write(command.encode("ascii"))
+            self.serial_connection.write((command + "\n").encode("ascii"))
             self.serial_connection.flush()
         except OSError:
             self._mark_light_controller_disconnected()
@@ -1278,6 +1326,9 @@ class ShrimpCameraWindow(QMainWindow):
     def set_light_mode(self, mode: str) -> None:
         is_manual = mode == "manual"
         self.light_slider.setEnabled(is_manual)
+        self.adc_value.setVisible(not is_manual)
+        if not is_manual:
+            self.adc_value.setText("ADC —")
         self.light_command_timer.stop()
         if is_manual:
             self._write_light_command(f"M{self.light_slider.value():03d}")
@@ -1310,12 +1361,24 @@ class ShrimpCameraWindow(QMainWindow):
         QTimer.singleShot(0, self._sync_camera_controls_width)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        # Beri respons instan: jendela hilang dulu, cleanup jalan di belakang.
+        self.quit_button.setEnabled(False)
+        self.hide()
+        QApplication.processEvents()
+
+        self.light_command_timer.stop()
+        self.light_read_timer.stop()
+        self.serial_retry_timer.stop()
+
         self.stop_camera()
+
         if self.measurement_thread.isRunning():
             self.measurement_shutdown.emit()
-            self.measurement_thread.wait()
-        self.light_command_timer.stop()
-        self.serial_retry_timer.stop()
+            # Batasi waktu tunggu supaya tidak menggantung selamanya.
+            if not self.measurement_thread.wait(5000):
+                self.measurement_thread.terminate()
+                self.measurement_thread.wait()
+
         if self.serial_connection is not None:
             try:
                 self.serial_connection.close()
